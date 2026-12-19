@@ -63,6 +63,9 @@ OBJECTS += $(BUILD)/host.o
 endif
 
 EXAMPLES := $(addprefix $(BUILD)/,read write)
+ifeq ($(PPU),1)
+EXAMPLES += $(BUILD)/local_rw
+endif
 
 .PHONY: all
 all: $(BUILD)/libmflashkv_cuda.a $(EXAMPLES)
