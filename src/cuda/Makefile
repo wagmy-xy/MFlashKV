@@ -1,7 +1,7 @@
 ROOT := ../..
 CUDA ?= /usr/local/cuda
 DOCA ?= /opt/mellanox/doca
-ARCH ?= sm_90
+ARCH ?= $(if $(filter 1,$(PPU)),sdk,sm_90)
 # Largest queue depth a link may use (storage sizing); each link runs at the
 # depth its endpoint reports (256, 512, 1024 or 2048, at most DEPTH).
 DEPTH ?= 2048
@@ -12,6 +12,17 @@ BUILD := $(ROOT)/build/$(if $(filter 1,$(LOCAL_ONLY)),cuda-local,cuda)/$(subst $
 else ifeq ($(LOCAL_ONLY),1)
 override BUILD := $(BUILD)/cuda-local
 endif
+# Keep the PPU store and the NVIDIA PTX in separate objects.
+ifeq ($(PPU),1)
+ifneq ($(LOCAL_ONLY),1)
+$(error PPU=1 requires make cuda-local)
+endif
+ifneq ($(ARCH),sdk)
+$(error PPU=1 uses the SDK default architecture, omit ARCH or set ARCH=sdk)
+endif
+override BUILD := $(BUILD)/ppu
+override CPPFLAGS += -DMFLASHKV_PPU
+endif
 # Honor caller overrides while using g++ for the default C++ compiler.
 ifeq ($(origin CXX),default)
 CXX := g++
@@ -21,6 +32,13 @@ NVCC := $(CUDA)/bin/nvcc
 # Keep the public layout and SDK headers in sync with every caller.
 override CPPFLAGS += -I$(ROOT)/include -I$(CUDA)/include -DMFLASHKV_IO_DEPTH=$(DEPTH)
 CXXFLAGS += -std=c++17 -O2 -Wall -Wextra -fPIC -MMD -MP
+ifeq ($(PPU),1)
+# Use the SDK defaults for both device compilation and final linking.
+NVFLAGS := -std=c++17 -O2
+CUDA_LINK := $(NVCC)
+CUDA_LDFLAGS := -L$(CUDA)/lib64 -L$(CUDA)/lib64/stubs
+CUDA_LIBS :=
+else
 # Keep TMA and native write ordering in forward-compatible PTX for Hopper and newer.
 PTX := $(patsubst sm_%,compute_%,$(firstword $(ARCH)))
 ifneq ($(filter compute_5% compute_6% compute_7% compute_8%,$(PTX)),)
@@ -30,6 +48,8 @@ GENCODE := $(foreach sm,$(ARCH),-gencode arch=$(patsubst sm_%,compute_%,$(sm)),c
 NVFLAGS := -std=c++17 -O2 $(GENCODE) -gencode arch=$(PTX),code=$(PTX) -ccbin $(CXX) -Xcompiler=-Wall,-Wextra,-fPIC
 CUDA_LDFLAGS := -L$(CUDA)/lib64 -L$(CUDA)/lib64/stubs -Wl,-rpath,$(CUDA)/lib64
 CUDA_LIBS := -lcudart
+CUDA_LINK := $(CXX)
+endif
 DOCA_LDFLAGS := -L$(DOCA)/lib/x86_64-linux-gnu -Wl,-rpath,$(DOCA)/lib/x86_64-linux-gnu
 HOST_LIBS := -lcuda
 OBJECTS := $(BUILD)/batch_kernels.o $(BUILD)/local_host.o
@@ -60,6 +80,6 @@ $(BUILD)/libmflashkv_cuda.a: $(OBJECTS)
 	$(AR) rcs $@ $^
 
 $(EXAMPLES): $(BUILD)/%: $(BUILD)/%.o $(BUILD)/libmflashkv_cuda.a
-	$(CXX) $(LDFLAGS) $(CUDA_LDFLAGS) $^ $(HOST_LIBS) $(CUDA_LIBS) $(LDLIBS) -o $@
+	$(CUDA_LINK) $(LDFLAGS) $(CUDA_LDFLAGS) $^ $(HOST_LIBS) $(CUDA_LIBS) $(LDLIBS) -o $@
 
 -include $(wildcard $(BUILD)/*.d)

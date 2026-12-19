@@ -4,6 +4,9 @@
 #include "batch.cuh"
 #endif
 #include <cuda_runtime.h>
+#ifdef MFLASHKV_PPU
+#include <cstdio>
+#endif
 
 namespace mflashkv::cuda {
 namespace {
@@ -99,6 +102,9 @@ __global__ void __launch_bounds__(detail::kFinishThreads) finish(const IoBatch* 
         return;
     }
 #endif
+#ifdef MFLASHKV_PPU
+    finish_link<detail::post_local, detail::finish_local<Pipelined>>(b, seen);
+#else
     auto& scratch = detail::local_read_scratch();
     detail::init_read_barriers(scratch);
     if (threadIdx.x >= 32) {
@@ -109,11 +115,15 @@ __global__ void __launch_bounds__(detail::kFinishThreads) finish(const IoBatch* 
     if (!threadIdx.x)
         scratch.count = 0;
     detail::read_barrier<1>();
+#endif
 }
 
 int launch_status(cudaError_t e) {
     if (e == cudaSuccess)
         return 0;
+#ifdef MFLASHKV_PPU
+    std::fprintf(stderr, "[local] kernel launch error %d (%s)\n", int(e), cudaGetErrorString(e));
+#endif
     if (e == cudaErrorStreamCaptureInvalidated || e == cudaErrorStreamCaptureUnsupported)
         return -ECANCELED;
     return -EIO;
@@ -122,11 +132,17 @@ int launch_status(cudaError_t e) {
 
 namespace detail {
 cudaError_t configure_finish_kernels() {
-    constexpr int bytes = sizeof(LocalReadScratch);
+#ifdef MFLASHKV_PPU
+    static_assert(kFinishThreads == 32 && kFinishDynamicBytes == 0);
+    std::fprintf(stderr, "[local] PPU finish: single warp, direct copy, dynamic_smem=0\n");
+    return cudaSuccess;
+#else
+    constexpr int bytes = kFinishDynamicBytes;
     const auto status = cudaFuncSetAttribute(finish<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
     if (status != cudaSuccess)
         return status;
     return cudaFuncSetAttribute(finish<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
+#endif
 }
 } // namespace detail
 
@@ -146,10 +162,10 @@ int finish_batches(const IoBatch* batches, uint32_t n, cudaStream_t stream, Read
         return -EINVAL;
     switch (policy) {
     case ReadPolicy::Fused:
-        finish<false><<<n, detail::kFinishThreads, sizeof(detail::LocalReadScratch), stream>>>(batches);
+        finish<false><<<n, detail::kFinishThreads, detail::kFinishDynamicBytes, stream>>>(batches);
         break;
     case ReadPolicy::Pipelined:
-        finish<true><<<n, detail::kFinishThreads, sizeof(detail::LocalReadScratch), stream>>>(batches);
+        finish<true><<<n, detail::kFinishThreads, detail::kFinishDynamicBytes, stream>>>(batches);
         break;
     default:
         return -EINVAL;

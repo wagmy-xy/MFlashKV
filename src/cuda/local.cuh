@@ -1,7 +1,19 @@
 #pragma once
 #include "queue.cuh"
+#ifdef MFLASHKV_PPU
+#include "ppu_doorbell.cuh"
+#endif
 
 namespace mflashkv::cuda::detail {
+#ifdef MFLASHKV_PPU
+// The queue owner also copies the pages. Only the compacted CQ slot IDs
+// need to be shared between lanes.
+inline constexpr unsigned kFinishThreads = 32;
+inline constexpr unsigned kFinishDynamicBytes = 0;
+struct LocalReadScratch {
+    uint32_t slots[32];
+};
+#else
 inline constexpr unsigned kLocalReadWarps = 16;
 inline constexpr unsigned kFinishThreads = 32 * kLocalReadWarps;
 
@@ -11,6 +23,8 @@ struct LocalReadScratch {
     uint32_t slots[32], count, completed;
     const IoRequest* requests;
 };
+inline constexpr unsigned kFinishDynamicBytes = sizeof(LocalReadScratch);
+#endif
 
 __device__ constexpr bool pre_hopper() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
@@ -21,7 +35,12 @@ __device__ constexpr bool pre_hopper() {
 }
 
 __device__ inline bool needs_hbm_fence(const DeviceLink* q) {
+#ifdef MFLASHKV_PPU
+    // Do not infer peer-write ordering from the SDK's CUDA architecture macro.
+    return q->remote.memory.buffer_kind == MFLASHKV_BUFFER_HBM;
+#else
     return pre_hopper() && q->remote.memory.buffer_kind == MFLASHKV_BUFFER_HBM;
+#endif
 }
 
 __device__ inline uint8_t* slot_address(const DeviceLink* q, uint32_t slot) {
@@ -41,8 +60,12 @@ __device__ inline void copy_page(const Lanes& lanes, uint8_t* dst, const uint8_t
 
 // Called by the leader after all SQ/data stores (or CQ reads) have joined the warp.
 __device__ inline void nvme_doorbell(uint64_t addr, uint32_t value) {
+#ifdef MFLASHKV_PPU
+    ppu_doorbell(addr, value);
+#else
     asm volatile("fence.acq_rel.sys;\n\tst.global.mmio.relaxed.sys.u32 [%0], %1;" ::"l"(addr), "r"(value)
                  : "memory");
+#endif
 }
 
 __device__ inline bool post_local(DeviceLink* q, const Lanes& lanes, Operation op, const IoRequest* req,
@@ -69,6 +92,26 @@ __device__ inline bool post_local(DeviceLink* q, const Lanes& lanes, Operation o
     return true;
 }
 
+#ifdef MFLASHKV_PPU
+template <bool Pipelined>
+__device__ inline void dispatch_slots(DeviceLink* q, const Lanes& lanes, LocalReadScratch& scratch,
+                                      const IoRequest* req, unsigned count, const uint32_t* seen = nullptr,
+                                      unsigned completed = 0) {
+    // Pipelined reads compact one CQ round. Fused and deferred HBM reads
+    // pass a whole wave, which can be much larger than the slot ID array.
+    const bool indexed = Pipelined && !needs_hbm_fence(q);
+    if (!lanes.rank)
+        q->statistics.data_reads += count - completed;
+    sync(lanes);
+    for (unsigned i = 0; i < count; ++i) {
+        if (completed && (seen[i / 32] & (1u << (i % 32))))
+            continue;
+        const uint32_t slot = indexed ? scratch.slots[i] : i;
+        copy_page(lanes, req[slot].address, slot_address(q, slot));
+    }
+    sync(lanes);
+}
+#else
 __device__ inline LocalReadScratch& local_read_scratch() {
     extern __shared__ LocalReadScratch scratch[];
     return scratch[0];
@@ -159,6 +202,7 @@ __device__ inline void dispatch_slots(DeviceLink* q, const Lanes& lanes, LocalRe
     copy_slots<Pipelined>(q, lanes, scratch, seen);
     read_barrier<2>();
 }
+#endif
 
 __device__ inline uint64_t acquire_cqe_word(const nvme::Completion* cqe) {
     uint64_t entry;
@@ -212,7 +256,11 @@ __device__ inline bool fence_hbm_reads(DeviceLink* q, const SubmitState& wave, c
 template <bool Pipelined>
 __device__ inline WaveResult finish_local(DeviceLink* q, const Lanes& lanes, const SubmitState& wave,
                                           const IoRequest* req, IoStatus* results, uint32_t* seen) {
+#ifdef MFLASHKV_PPU
+    __shared__ LocalReadScratch scratch;
+#else
     LocalReadScratch& scratch = local_read_scratch();
+#endif
     const bool read = wave.op == Operation::Read;
     const bool deferred = read && needs_hbm_fence(q);
     const bool fused = !Pipelined && read && !deferred;

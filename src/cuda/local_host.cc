@@ -1,6 +1,7 @@
 #include "host_internal.hpp"
 #include "mflashkv/local_uapi.h"
 #include <cuda_runtime.h>
+#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <new>
@@ -8,6 +9,12 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <unistd.h>
+
+#ifdef MFLASHKV_PPU
+#define LOCAL_TRACE(...) std::fprintf(stderr, "[local] " __VA_ARGS__)
+#else
+#define LOCAL_TRACE(...) ((void)0)
+#endif
 
 namespace mflashkv::cuda::detail {
 // Both transports use the same namespace geometry and SSD-visible slot addresses.
@@ -74,17 +81,23 @@ static int cuda_error(CUresult e) {
     return cuda_process_exit_required(e) ? kProcessExitRequired : -EIO;
 }
 static void checked(cudaError_t e) {
-    if (int rc = cuda_error(e))
+    if (int rc = cuda_error(e)) {
+        LOCAL_TRACE("CUDA error %d (%s)\n", int(e), cudaGetErrorString(e));
         throw rc;
+    }
 }
 static uint8_t* map_local(LinkResources& r, off_t offset, uint32_t bytes, unsigned int flags = 0) {
+    LOCAL_TRACE("mmap %s bytes=%u\n", offset == MFLASHKV_LOCAL_DB_OFFSET ? "doorbells" :
+                offset == MFLASHKV_LOCAL_QUEUE_OFFSET ? "SQ/CQ" : "data", bytes);
     void* host = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, r.target_fd, offset);
     if (host == MAP_FAILED)
         throw -errno;
     r.mappings.push_back({host, bytes, false});
+    LOCAL_TRACE("cudaHostRegister flags=%#x\n", cudaHostRegisterMapped | flags);
     checked(cudaHostRegister(host, bytes, cudaHostRegisterMapped | flags));
     r.mappings.back().registered = true;
     void* device = nullptr;
+    LOCAL_TRACE("cudaHostGetDevicePointer\n");
     checked(cudaHostGetDevicePointer(&device, host, 0));
     return static_cast<uint8_t*>(device);
 }
@@ -100,12 +113,16 @@ static void map_staging(LinkResources& r, RemoteMemory& memory, const mflashkv_l
     size_t cq_offset = sq_bytes;
     uint8_t *queues, *pool;
     if (e.buffer_kind == MFLASHKV_BUFFER_HBM) {
+        LOCAL_TRACE("cuIpcOpenMemHandle for HBM\n");
         CUipcMemHandle handle;
         static_assert(sizeof(handle) == sizeof(claim.ipc.ipc_handle));
         memcpy(&handle, claim.ipc.ipc_handle, sizeof(handle));
         CUdeviceptr ptr;
-        if (int rc = cuda_error(cuIpcOpenMemHandle(&ptr, handle, CU_IPC_MEM_LAZY_ENABLE_PEER_ACCESS)))
+        const auto imported = cuIpcOpenMemHandle(&ptr, handle, CU_IPC_MEM_LAZY_ENABLE_PEER_ACCESS);
+        if (int rc = cuda_error(imported)) {
+            LOCAL_TRACE("cuIpcOpenMemHandle failed CUresult=%d\n", int(imported));
             throw rc;
+        }
         queues = reinterpret_cast<uint8_t*>(ptr);
         cq_offset = MFLASHKV_SQ_BYTES;
         pool = queues + MFLASHKV_QUEUE_BYTES;
@@ -131,14 +148,19 @@ int open_local_link(const LocalLinkOptions& o, IoLink* link) {
         return rc;
     if (gpu.major < 8)
         return -ENOTSUP;
-    if (int rc = detail::cuda_error(detail::configure_finish_kernels()))
+    LOCAL_TRACE("configure finish kernels (compute capability %d.%d)\n", gpu.major, gpu.minor);
+    const auto configured = detail::configure_finish_kernels();
+    if (int rc = detail::cuda_error(configured)) {
+        LOCAL_TRACE("configure error %d (%s)\n", int(configured), cudaGetErrorString(configured));
         return rc;
+    }
     try {
         auto owner = std::make_unique<detail::LinkResources>();
         auto* r = owner.get();
         // Reserve the doorbell, queue and data mappings before claiming the QID.
         r->mappings.reserve(3);
         r->gpu = o.gpu;
+        LOCAL_TRACE("open %s\n", o.target_device);
         r->target_fd = open(o.target_device, O_RDWR | O_CLOEXEC);
         if (r->target_fd < 0)
             return -errno;
@@ -148,8 +170,12 @@ int open_local_link(const LocalLinkOptions& o, IoLink* link) {
         mflashkv_local_claim claim{};
         claim.target.index = o.index;
         claim.target.qid = o.qid;
+        LOCAL_TRACE("QUERY index=%u qid=%u\n", o.index, o.qid);
         if (ioctl(r->target_fd, MFLASHKV_LOCAL_QUERY, &claim))
             throw -errno;
+        LOCAL_TRACE("state=%u ABI=%u depth=%u capacity=%u lba_bytes=%u\n", claim.target.state,
+                    claim.target.endpoint.abi, claim.target.endpoint.depth, kQueueDepth,
+                    claim.target.endpoint.lba_bytes);
         DeviceLink initial{};
         initial.transport = LinkTransport::Local;
         initial.timeout_ns = o.timeout_ns;
@@ -163,14 +189,20 @@ int open_local_link(const LocalLinkOptions& o, IoLink* link) {
                 throw -ENOTSUP;
         }
         // A claim consumes the QID. Only the successful claim owns the current slot addresses.
+        LOCAL_TRACE("CLAIM index=%u qid=%u\n", o.index, o.qid);
         if (ioctl(r->target_fd, MFLASHKV_LOCAL_CLAIM, &claim))
             throw -errno;
+        if (claim.target.endpoint.buffer_kind != initial.remote.memory.buffer_kind ||
+            claim.target.endpoint.depth != initial.remote.nvme.depth)
+            throw -EPROTO;
+        LOCAL_TRACE("QID consumed, importing slots\n");
         if (int rc = detail::import_slots(initial.remote, claim.target.endpoint))
             throw rc;
         // Keep the imported addresses on the host even if descriptor setup fails.
         link->remote = {{}, initial.remote.nvme, initial.remote.memory};
         detail::map_staging(*r, link->remote.memory, claim);
         initial.remote.memory = link->remote.memory;
+        LOCAL_TRACE("upload device link\n");
         detail::checked(cudaMalloc(&r->device, sizeof(initial)));
         detail::checked(cudaMemcpy(r->device, &initial, sizeof(initial), cudaMemcpyHostToDevice));
         detail::checked(cudaStreamSynchronize(nullptr));
