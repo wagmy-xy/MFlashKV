@@ -3,4 +3,7 @@
 set -euo pipefail
 source "$(dirname "$0")/common.sh"
 prepare_test 0 "$@"
-"$client" "$@" 2>&1 | tee "$out/client.log"
+run_client 0 "$@"
+if [[ $1 == --bench-* ]]; then
+    echo '[PASS] DRAM benchmark complete'
+fi

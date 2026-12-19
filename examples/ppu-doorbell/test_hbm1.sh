@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# One DMA-BUF backs the SQ, CQ and payload slots.
+# One owner holds a separate DMA-BUF per queue until the controller stops.
 set -euo pipefail
 source "$(dirname "$0")/common.sh"
 prepare_test 1 "$@"
@@ -27,9 +27,13 @@ if [[ -z $index ]]; then
     exit 1
 fi
 
-echo "[hbm] binding GPU=$gpu SSD=$3 index=$index QID=$4 block=$5"
+qids=()
+for ((i=1; i<=bench_queues; ++i)); do qids+=("$i"); done
+echo "[hbm] binding GPU=$gpu SSD=$3 index=$index QID=1..$bench_queues block=$5"
 log="$out/hbm-owner.log"
-./target/target_hbm local "$gpu" "$index" "$4" >"$log" &
+label="HBM end-to-end verified"
+if [[ $1 == --bench-* ]]; then label="HBM benchmark complete"; fi
+./target/target_hbm local "$gpu" "$index" "${qids[@]}" >"$log" &
 owner=$!
 cleanup() {
     local rc=$?
@@ -42,16 +46,16 @@ cleanup() {
         rc=1
     fi
     if ((rc == 0)); then
-        echo "[PASS] HBM end-to-end verified and target $index stopped"
+        echo "[PASS] $label and target $index stopped"
     fi
     exit "$rc"
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM HUP
-for ((attempt=0; attempt<300; ++attempt)); do
+for ((attempt=0; attempt<300+10*(bench_queues-1); ++attempt)); do
     if grep -q '^HBM READY:' "$log" 2>/dev/null; then
         cat "$log"
-        "$client" --hbm-overwrite "$gpu" "$3" "$4" "$5" 2>&1 | tee "$out/client.log"
+        run_client 1 "$@"
         exit 0
     fi
     if ! kill -0 "$owner" 2>/dev/null; then
@@ -60,5 +64,5 @@ for ((attempt=0; attempt<300; ++attempt)); do
     fi
     sleep 0.1
 done
-echo '[FAIL] HBM owner did not become ready within 30 seconds' >&2
+echo '[FAIL] HBM owner timed out while preparing queues' >&2
 exit 1

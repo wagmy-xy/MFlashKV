@@ -1,8 +1,11 @@
-#include "common.hpp"
+#include "local_bench.hpp"
 #include <algorithm>
 #include <array>
 #include <chrono>
 #include <cinttypes>
+#include <memory>
+#include <optional>
+#include <unordered_set>
 #include <random>
 #include <sstream>
 #include <strings.h>
@@ -61,7 +64,8 @@ struct Loopback {
 };
 
 struct Test {
-    io::IoLink link;
+    std::unique_ptr<io::IoLink[]> links;
+    uint32_t link_count = 0;
     cudaStream_t stream = nullptr;
     Batch* device = nullptr;
     uint8_t* pages = nullptr;
@@ -89,7 +93,33 @@ struct Test {
         runtime(cudaMalloc(&pages, 2 * kBlockBytes), "cudaMalloc(pages)");
     }
 
-    void open(const io::LocalLinkOptions& options) {
+    void open(io::LocalLinkOptions options, uint32_t count) {
+        links = std::make_unique<io::IoLink[]>(count);
+        std::unordered_set<uint64_t> slots;
+        for (uint32_t i = 0; i < count; ++i, ++options.qid) {
+            // Include partially opened links in cleanup if a later claim fails.
+            auto& link = links[link_count++];
+            open_one(options, link);
+            const auto& nv = link.remote.nvme;
+            const auto& first = links[0].remote.nvme;
+            if (nv.qid != options.qid || nv.first_block != options.first_block ||
+                nv.block_count != options.block_count || nv.nsid != first.nsid ||
+                nv.lba_bytes != first.lba_bytes || nv.ns_lbas != first.ns_lbas)
+                throw std::runtime_error("Unexpected QID or namespace geometry");
+            const auto& m = link.remote.memory;
+            for (uint32_t j = 0; j < i; ++j) {
+                const auto& prev = links[j].remote.memory;
+                if (prev.sq.addr == m.sq.addr || prev.cq.addr == m.cq.addr ||
+                    prev.sqdb.addr == m.sqdb.addr || prev.cqdb.addr == m.cqdb.addr)
+                    throw std::runtime_error("Aliased queues or doorbells");
+            }
+            for (uint32_t j = 0; j < nv.depth; ++j)
+                if (!slots.insert(m.data_dma[j]).second)
+                    throw std::runtime_error("Aliased payload DMA slots");
+        }
+    }
+
+    void open_one(const io::LocalLinkOptions& options, io::IoLink& link) {
         example::check(io::open_local_link(options, &link), "open_local_link");
         const auto& nv = link.remote.nvme;
         const auto& m = link.remote.memory;
@@ -97,8 +127,8 @@ struct Test {
             nv.depth != io::kQueueDepth || nv.depth < 4 || !m.sq.addr || !m.cq.addr ||
             !m.data.addr || m.data.bytes < nv.depth * kBlockBytes || m.data_dma[0] == m.data_dma[1])
             throw std::runtime_error("unexpected queue mode, depth or DMA slots, refusing I/O");
-        std::fprintf(stderr, "[ready] nsid=%u depth=%u lba_bytes=%u slba=%" PRIu64 " staging=%s\n",
-                     nv.nsid, nv.depth, nv.lba_bytes, nv.first_block * (kBlockBytes / nv.lba_bytes),
+        std::fprintf(stderr, "[ready] qid=%u nsid=%u depth=%u lba_bytes=%u slba=%" PRIu64 " staging=%s\n",
+                     nv.qid, nv.nsid, nv.depth, nv.lba_bytes, nv.first_block * (kBlockBytes / nv.lba_bytes),
                      link.remote.memory.buffer_kind == MFLASHKV_BUFFER_DRAM ? "DRAM" : "HBM");
         if (hbm) {
             if (m.cq.addr != m.sq.addr + MFLASHKV_SQ_BYTES ||
@@ -201,8 +231,8 @@ struct Test {
     }
 
     void verify_hbm(const Page& expected) {
-        const auto& m = link.remote.memory;
-        const auto& nv = link.remote.nvme;
+        const auto& m = links[0].remote.memory;
+        const auto& nv = links[0].remote.nvme;
         // A fresh QID has exactly one write, two reads and one ordering read.
         nvme::Command sq[4]{};
         runtime(cudaMemcpy(sq, reinterpret_cast<void*>(m.sq.addr), sizeof(sq), cudaMemcpyDeviceToHost),
@@ -247,9 +277,9 @@ struct Test {
         } else if (hbm) {
             // The write has completed. Eliminate stale data in both DMA destinations
             // and the extra ordering slot before allowing the SSD to fill them.
-            const auto& m = link.remote.memory;
+            const auto& m = links[0].remote.memory;
             auto* pool = reinterpret_cast<uint8_t*>(m.data.addr);
-            for (unsigned slot : {0u, 1u, link.remote.nvme.depth - 1}) {
+            for (unsigned slot : {0u, 1u, links[0].remote.nvme.depth - 1}) {
                 auto* dst = pool + slot * kBlockBytes;
                 Page before;
                 runtime(cudaMemsetAsync(dst, 0x5a, kBlockBytes, stream), "poison HBM slot");
@@ -288,8 +318,14 @@ struct Test {
     }
 
     void close() {
-        std::fprintf(stderr, "[close] releasing local link and buffers\n");
-        example::check(io::close_link(&link), "close_link");
+        std::fprintf(stderr, "[close] releasing %u local links and buffers\n", link_count);
+        int error = 0;
+        while (link_count) {
+            const int rc = io::close_link(&links[--link_count]);
+            if (rc && !error)
+                error = rc;
+        }
+        example::check(error, "close_link");
         if (loop)
             runtime(cudaFree(loop), "cudaFree(loopback)");
         if (stream)
@@ -306,39 +342,70 @@ int main(int argc, char** argv) {
     const bool hbm_probe = argc == 3 && std::strcmp(argv[1], "--hbm-probe") == 0;
     const bool hbm_write = argc == 6 && std::strcmp(argv[1], "--hbm-overwrite") == 0;
     const bool check_only = hbm_probe || (argc == 3 && std::strcmp(argv[1], "--check") == 0);
-    if (!check_only && !hbm_write && (argc != 6 || std::strcmp(argv[1], "--overwrite") != 0)) {
+    const bool bench = argc == 8 && (!std::strcmp(argv[1], "--bench-read") ||
+                                     !std::strcmp(argv[1], "--bench-overwrite")) &&
+                       (!std::strcmp(argv[7], "0") || !std::strcmp(argv[7], "1"));
+    const bool plan = argc == 7 && !std::strcmp(argv[1], "--bench-plan");
+    const bool dram_write = argc == 6 && !std::strcmp(argv[1], "--overwrite");
+    if (!plan && !bench && !check_only && !hbm_write && !dram_write) {
         std::fprintf(stderr, "Usage: local_rw --check|--hbm-probe GPU (PPU memory only)\n");
         std::fprintf(stderr, "Usage: local_rw --overwrite|--hbm-overwrite GPU SSD_BDF QID BLOCK_ID\n"
                              "Permanently overwrites one 4096-byte block and consumes one fresh QID.\n");
+        std::fprintf(stderr, "Usage: local_rw --bench-read|--bench-overwrite GPU SSD_BDF QID FIRST BLOCKS HBM\n");
         return 2;
     }
     Test test;
-    test.hbm = hbm_probe || hbm_write;
+    test.hbm = hbm_probe || hbm_write || (bench && argv[7][0] == '1');
     bool passed = false;
     try {
         io::LocalLinkOptions options;
+        std::optional<example::LocalBench> perf;
+        if (plan || bench)
+            perf.emplace(argv[6], !std::strcmp(argv[1], "--bench-overwrite"));
         if (!check_only) {
             options.qid = example::Session::number<uint32_t>(argv[4]);
             options.first_block = example::Session::number<uint64_t>(argv[5]);
-            options.block_count = 1;
-            if (!options.qid || options.qid > MFLASHKV_QPS)
-                throw std::runtime_error("Invalid QID");
+            options.block_count = perf ? perf->blocks : 1;
+            if (options.first_block > UINT64_MAX - options.block_count)
+                throw std::runtime_error("Overflowing block range");
+            const auto queues = perf ? perf->max_queues() : 1u;
+            if (!options.qid || options.qid > MFLASHKV_QPS - queues + 1)
+                throw std::runtime_error("Invalid QID range");
+            if (plan) {
+                std::printf("%u\n", queues);
+                return 0;
+            }
+            if (queues > 1) {
+                std::ifstream file("/sys/module/mflashkv_target/parameters/queue_count");
+                uint32_t available;
+                if (!(file >> available) || options.qid + queues - 1 > available)
+                    throw std::runtime_error("Check target queue_count before claiming the requested QIDs");
+            }
             options.index = target_index(argv[3]);
             std::ifstream mode("/sys/module/mflashkv_target/parameters/hbm");
             std::string enabled;
-            if (!(mode >> enabled) || (enabled != (hbm_write ? "Y" : "N") &&
-                                       enabled != (hbm_write ? "1" : "0")))
-                throw std::runtime_error(hbm_write ? "HBM test requires hbm=1" : "DRAM test requires hbm=0");
+            if (!(mode >> enabled) || (enabled != (test.hbm ? "Y" : "N") &&
+                                       enabled != (test.hbm ? "1" : "0")))
+                throw std::runtime_error(test.hbm ? "HBM test requires hbm=1" : "DRAM test requires hbm=0");
         }
         test.init(options, argv[2]);
         // The HBM runner already launched the loopback before binding the owner.
-        if (!hbm_write)
+        if (!test.hbm || hbm_probe)
             test.check_kernels(options);
         if (!check_only) {
-            std::fprintf(stderr, "[start] C doorbell SSD=%s index=%u qid=%u overwrite block=%" PRIu64 "\n",
-                         argv[3], options.index, options.qid, options.first_block);
-            test.open(options);
-            test.run(test.link.device);
+            if (perf)
+                std::fprintf(stderr, "[bench] hbm=%d SSD=%s index=%u qid=%u %s first=%" PRIu64
+                             " blocks=%u pattern=%s\n", int(test.hbm), argv[3], options.index, options.qid,
+                             perf->overwrite ? "OVERWRITE" : "read-only", options.first_block,
+                             perf->blocks, perf->pattern.c_str());
+            else
+                std::fprintf(stderr, "[start] C doorbell SSD=%s index=%u qid=%u overwrite block=%" PRIu64 "\n",
+                             argv[3], options.index, options.qid, options.first_block);
+            test.open(options, perf ? perf->max_queues() : 1u);
+            if (perf)
+                perf->run(test.links.get(), test.stream, test.hbm, argv[2], argv[3]);
+            else
+                test.run(test.links[0].device);
         }
         passed = true;
     } catch (const std::exception& e) {
@@ -350,7 +417,9 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "[FAIL] cleanup: %s\n", e.what());
         return 1;
     }
-    if (passed && hbm_probe)
+    if (passed && bench)
+        std::fprintf(stderr, "[bench] sweep complete, links closed\n");
+    else if (passed && hbm_probe)
         std::fprintf(stderr, "[check] HBM loopback complete, DMA-BUF and IPC checks pending\n");
     else if (passed && hbm_write)
         std::fprintf(stderr, "[hbm] SQEs, raw slots and both application pages verified\n");
