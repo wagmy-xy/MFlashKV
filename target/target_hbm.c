@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
 #include "mflashkv/local_uapi.h"
@@ -18,9 +19,10 @@ static bool cuda_ok(CUresult status,const char *operation)
     const char *name="unknown";
     if(status==CUDA_SUCCESS)return true;
     cuGetErrorName(status,&name);
-    fprintf(stderr,"%s: %s\n",operation,name);return false;
+    fprintf(stderr,"%s: %s (CUresult=%d)\n",operation,name,(int)status);return false;
 }
-static bool bind_hbm(int fd,CUdevice gpu,CUdeviceptr buffer,struct mflashkv_hbm_request request)
+static bool bind_hbm(int fd,CUdevice gpu,CUdeviceptr buffer,struct mflashkv_hbm_request request,
+                     bool require_local)
 {
     struct mflashkv_local_hbm h={.target=request};
     CUipcMemHandle ipc;
@@ -29,12 +31,16 @@ static bool bind_hbm(int fd,CUdevice gpu,CUdeviceptr buffer,struct mflashkv_hbm_
     int rc;
     _Static_assert(sizeof(uuid)==sizeof(h.ipc.gpu_uuid),"CUDA UUID size");
     _Static_assert(sizeof(ipc)==sizeof(h.ipc.ipc_handle),"CUDA IPC handle size");
-    if(exported==CUDA_ERROR_NOT_SUPPORTED) {
+    if(exported==CUDA_ERROR_NOT_SUPPORTED && !require_local) {
         /* A DMA-BUF alone is sufficient for a RoCE QID. */
         rc=ioctl(fd,MFLASHKV_SET_HBM,&request);
     } else {
-        if(!cuda_ok(exported,"export local queues and slots") ||
-           !cuda_ok(cuDeviceGetUuid(&uuid,gpu),"get GPU UUID"))return false;
+        if(!cuda_ok(exported,"cuIpcGetMemHandle") ||
+           !cuda_ok(cuDeviceGetUuid(&uuid,gpu),"cuDeviceGetUuid"))return false;
+        if(require_local) {
+            fprintf(stderr,"[hbm] IPC handle and device UUID exported\n");
+            if(fd<0)return true; /* probe-local never opens the target */
+        }
         memcpy(h.ipc.gpu_uuid,&uuid,sizeof(uuid));memcpy(h.ipc.ipc_handle,&ipc,sizeof(ipc));
         rc=ioctl(fd,MFLASHKV_LOCAL_SET_HBM,&h);
     }
@@ -55,7 +61,7 @@ int main(int argc,char **argv)
     CUdevice device;
     CUcontext context;
     CUdeviceptr buffers[MFLASHKV_QPS]={};
-    bool selected[MFLASHKV_QPS]={},bound=false,probe;
+    bool selected[MFLASHKV_QPS]={},bound=false,probe,local;
     int gpu,index=0,fd=-1,export_fd=-1,supported=0,result=1;
     unsigned int i,count=0,sync=1;
     unsigned long long export_flags=0;
@@ -65,31 +71,74 @@ int main(int argc,char **argv)
     export_flags=CU_MEM_RANGE_FLAG_DMA_BUF_MAPPING_TYPE_PCIE;
 #endif
     if(argc<3) {
-        fprintf(stderr,"target_hbm GPU INDEX [QID ...] | target_hbm probe GPU\n");
+        fprintf(stderr,"target_hbm GPU INDEX [QID ...] | target_hbm probe GPU | "
+                       "target_hbm probe-local GPU | target_hbm local GPU INDEX QID [QID ...]\n");
         return 2;
     }
-    probe=!strcmp(argv[1],"probe");
-    gpu=number(argv[probe?2:1],65535);
-    if(gpu<0 || (probe && argc!=3))return 2;
+    local=!strcmp(argv[1],"local") || !strcmp(argv[1],"probe-local");
+    probe=!strcmp(argv[1],"probe") || !strcmp(argv[1],"probe-local");
+    if(local && !probe) {
+        if(argc<5)return 2;
+        ++argv;--argc;
+    }
+    const char *selector=argv[probe?2:1];
+    bool by_pci=local && strchr(selector,':');
+    gpu=number(selector,65535);
+    if((gpu<0 && !by_pci) || (probe && argc!=3))return 2;
     if(!probe) {
         index=number(argv[2],MFLASHKV_MAX_TARGETS-1);if(index<0)return 2;
         for(int n=3;n<argc;n++) {
             int qid=number(argv[n],MFLASHKV_QPS);
-            if(qid<=0 || selected[qid-1])return 2;
+            if(qid<=0 || selected[qid-1] || (local && qid!=n-2))return 2;
             selected[qid-1]=true;
         }
     }else selected[0]=true;
     action.sa_handler=stop_signal;sigemptyset(&action.sa_mask);
     sigaction(SIGINT,&action,NULL);sigaction(SIGTERM,&action,NULL);
-    if(!cuda_ok(cuInit(0),"cuInit") ||
-       !cuda_ok(cuDeviceGet(&device,gpu),"cuDeviceGet") ||
-       !cuda_ok(cuDeviceGetAttribute(&supported,CU_DEVICE_ATTRIBUTE_DMA_BUF_SUPPORTED,device),"DMA-BUF support") ||
-       !supported) { fprintf(stderr,"GPU DMA-BUF export is required\n");return 1; }
+    if(local)sigaction(SIGHUP,&action,NULL);
+    if(!cuda_ok(cuInit(0),"cuInit"))return 1;
+    if(by_pci) {
+        char bus[32]={};
+        if(!cuda_ok(cuDeviceGetByPCIBusId(&device,selector),"cuDeviceGetByPCIBusId") ||
+           !cuda_ok(cuDeviceGetPCIBusId(bus,sizeof(bus),device),"cuDeviceGetPCIBusId"))return 1;
+        if(strcasecmp(bus,selector)){fprintf(stderr,"[hbm] PPU PCI address mismatch\n");return 1;}
+        gpu=device;
+    } else if(!cuda_ok(cuDeviceGet(&device,gpu),"cuDeviceGet"))return 1;
+    CUresult attr=cuDeviceGetAttribute(&supported,CU_DEVICE_ATTRIBUTE_DMA_BUF_SUPPORTED,device);
+    if(local) {
+        /* Test the actual exporter even when the compatibility layer reports zero. */
+        fprintf(stderr,"[hbm] GPU=%d CU_DEVICE_ATTRIBUTE_DMA_BUF_SUPPORTED=%d CUresult=%d\n",
+                gpu,supported,(int)attr);
+        if(attr!=CUDA_SUCCESS && attr!=CUDA_ERROR_NOT_SUPPORTED && attr!=CUDA_ERROR_INVALID_VALUE) {
+            cuda_ok(attr,"DMA-BUF support");
+            return 1;
+        }
+    } else if(!cuda_ok(attr,"DMA-BUF support") || !supported) {
+        fprintf(stderr,"GPU DMA-BUF export is required\n");return 1;
+    }
     if(!cuda_ok(cuDevicePrimaryCtxRetain(&context,device),"cuDevicePrimaryCtxRetain"))return 1;
     if(!cuda_ok(cuCtxSetCurrent(context),"cuCtxSetCurrent"))goto cleanup;
     if(!probe) {
         fd=open(getenv("MFLASHKV_TARGET_DEVICE")?getenv("MFLASHKV_TARGET_DEVICE"):"/dev/mflashkv_target",O_RDWR|O_CLOEXEC);
         if(fd<0){perror("open target");goto cleanup;}
+        if(local) {
+            /* STOP affects the controller. Check all QIDs before binding the first one. */
+            unsigned int queues=argc-3;
+            for(i=0;i<queues;i++) {
+                memset(&request,0,sizeof(request));
+                request.index=index;request.qid=i+1;
+                if(ioctl(fd,MFLASHKV_QUERY,&request)){perror("query local HBM target");goto cleanup;}
+                if(request.endpoint.abi!=MFLASHKV_ABI || request.endpoint.buffer_kind!=MFLASHKV_BUFFER_HBM ||
+                   request.endpoint.depth!=256 || request.state!=MFLASHKV_NVME_READY ||
+                   request.initialized_qps!=queues || request.created_qps) {
+                    fprintf(stderr,"[hbm] need fresh hbm=1 queue_count=%u depth=256 target, "
+                            "qid=%u state=%u kind=%u initialized=%u live=%u depth=%u\n",
+                            queues,i+1,request.state,request.endpoint.buffer_kind,request.initialized_qps,
+                            request.created_qps,request.endpoint.depth);
+                    goto cleanup;
+                }
+            }
+        }
         if(argc==3) {
             request.index=index;request.qid=1;
             if(ioctl(fd,MFLASHKV_QUERY,&request)){perror("query target queues");goto cleanup;}
@@ -104,26 +153,51 @@ int main(int argc,char **argv)
         struct mflashkv_hbm_request h={.index=index,.qid=i+1};
         CUresult exported;
         if(stopping)goto cleanup;
-        if(!cuda_ok(cuMemAlloc(&buffers[i],bytes),"cuMemAlloc") ||
-           !cuda_ok(cuPointerSetAttribute(&sync,CU_POINTER_ATTRIBUTE_SYNC_MEMOPS,buffers[i]),"SYNC_MEMOPS") ||
-           !cuda_ok(cuMemsetD8(buffers[i],0,MFLASHKV_QUEUE_BYTES),"initialize SQ/CQ") ||
+        if(!cuda_ok(cuMemAlloc(&buffers[i],bytes),"cuMemAlloc"))goto cleanup;
+        bool synced=cuda_ok(cuPointerSetAttribute(&sync,CU_POINTER_ATTRIBUTE_SYNC_MEMOPS,buffers[i]),
+                            "SYNC_MEMOPS");
+        /* The offline probe can report independent failures in a single run.
+         * Never bind or declare success without every required operation. */
+        if(!synced && !(local && probe))goto cleanup;
+        if(local && synced)fprintf(stderr,"[hbm] SYNC_MEMOPS enabled\n");
+        if(!cuda_ok(cuMemsetD8(buffers[i],0,MFLASHKV_QUEUE_BYTES),"initialize SQ/CQ") ||
            !cuda_ok(cuMemsetD8(buffers[i]+MFLASHKV_QUEUE_BYTES,0xa5,MFLASHKV_DATA_BYTES),"initialize HBM data") ||
            !cuda_ok(cuCtxSynchronize(),"initialize synchronization"))goto cleanup;
-        exported=cuMemGetHandleForAddressRange(&export_fd,buffers[i],bytes,
-            CU_MEM_RANGE_HANDLE_TYPE_DMA_BUF_FD,export_flags);
-        if(exported==CUDA_ERROR_NOT_SUPPORTED && export_flags) {
-            /* Older exporters can share the same device allocation without the
-             * optional forced-PCIe flag. Both importing devices must still map
-             * this GPU DMA-BUF successfully; no CPU allocation is substituted. */
-            export_flags=0;
-            exported=cuMemGetHandleForAddressRange(&export_fd,buffers[i],bytes,
+        for(;;) {
+            int candidate=-1;
+            exported=cuMemGetHandleForAddressRange(&candidate,buffers[i],bytes,
                 CU_MEM_RANGE_HANDLE_TYPE_DMA_BUF_FD,export_flags);
+            if(local)fprintf(stderr,"[hbm] cuMemGetHandleForAddressRange mapping=%s bytes=%zu CUresult=%d\n",
+                             export_flags?"pcie":"default",bytes,(int)exported);
+            if(exported==CUDA_SUCCESS) {
+                export_fd=candidate;
+                break;
+            }
+            /* Retry only the optional PCIe flag, on the same allocation. */
+            if(!export_flags || (exported!=CUDA_ERROR_NOT_SUPPORTED &&
+                                 !(local && exported==CUDA_ERROR_INVALID_VALUE)))break;
+            export_flags=0;
         }
-        if(!cuda_ok(exported,"export GPU DMA-BUF"))goto cleanup;
-        if(!probe) {
+        bool valid=cuda_ok(exported,"export GPU DMA-BUF");
+        if(valid && local) {
+            /* The SSD importer requires an exact-size DMA-BUF. Check before binding. */
+            off_t size=lseek(export_fd,0,SEEK_END);
+            if(size<0)perror("[hbm] DMA-BUF size");
+            else if(size!=(off_t)bytes)
+                fprintf(stderr,"[hbm] DMA-BUF size=%lld expected=%zu\n",(long long)size,bytes);
+            valid=size==(off_t)bytes;
+            if(valid)fprintf(stderr,"[hbm] DMA-BUF exported bytes=%zu mapping=%s\n",
+                             bytes,export_flags?"pcie":"default");
+        }
+        if(local && probe) {
+            bool ipc=bind_hbm(-1,device,buffers[i],h,true);
+            if(!synced || !valid || !ipc)goto cleanup;
+        } else if(!valid)goto cleanup;
+        else if(!probe) {
             h.dma_buf_fd=export_fd;
-            if(!bind_hbm(fd,device,buffers[i],h))goto cleanup;
+            if(!bind_hbm(fd,device,buffers[i],h,local))goto cleanup;
             bound=true;
+            if(local)fprintf(stderr,"[hbm] bound index=%d qid=%u\n",index,i+1);
         }
         close(export_fd);export_fd=-1;++count;
     }
@@ -148,6 +222,7 @@ cleanup:
         while(ioctl(fd,MFLASHKV_STOP,&request)) {
             perror("HBM stop failed; allocation retained, retrying");sleep(1);
         }
+        if(local)fprintf(stderr,"[hbm] STOP index=%d complete, releasing allocation\n",index);
     }
     if(fd>=0)close(fd);
     if(export_fd>=0)close(export_fd);
